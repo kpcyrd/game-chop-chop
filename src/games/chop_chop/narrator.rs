@@ -1,4 +1,4 @@
-use crate::gfx;
+use crate::games::chop_chop::gfx;
 use crate::timer::Timer;
 use core::fmt::Debug;
 use core::mem;

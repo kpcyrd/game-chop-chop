@@ -1,5 +1,5 @@
-use crate::game::LANE_WIDTH;
-use crate::gfx::tile::Tile;
+use crate::games::chop_chop::game::LANE_WIDTH;
+use crate::games::chop_chop::gfx::tile::Tile;
 use core::fmt::Debug;
 use embedded_graphics::{draw_target::DrawTarget, pixelcolor::BinaryColor, prelude::*};
 

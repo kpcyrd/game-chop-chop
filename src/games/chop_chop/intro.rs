@@ -1,4 +1,4 @@
-use crate::gfx;
+use crate::games::chop_chop::gfx;
 use core::fmt::Debug;
 use embedded_graphics::{
     draw_target::DrawTarget,
@@ -8,8 +8,8 @@ use embedded_graphics::{
     text::{Baseline, Text},
 };
 
-const INTRO: ImageRaw<BinaryColor> = ImageRaw::new(include_bytes!("../video/intro.raw"), 37);
-const SIG: ImageRaw<BinaryColor> = ImageRaw::new(include_bytes!("../video/sig.raw"), 35);
+const INTRO: ImageRaw<BinaryColor> = ImageRaw::new(include_bytes!("../../../video/intro.raw"), 37);
+const SIG: ImageRaw<BinaryColor> = ImageRaw::new(include_bytes!("../../../video/sig.raw"), 35);
 
 const LOGO_Y_POSITION: i32 = 0;
 const HEADLINE_Y_POSITION: i32 = 66;
