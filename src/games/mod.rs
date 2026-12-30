@@ -1,4 +1,5 @@
 pub mod chop_chop;
+pub mod rush_hour;
 pub mod snake;
 
 use crate::launcher::Launcher;
@@ -23,6 +24,7 @@ pub enum Button {
 pub enum GameId {
     ChopChop,
     Snake,
+    RushHour,
 }
 
 /// Static descriptor displayed on the boot-time portrait Launcher cards.
@@ -37,7 +39,7 @@ pub struct GameMeta {
 /// To register a new game:
 /// 1. Create `src/games/<name>/mod.rs` exposing `META`, `on_button`, `tick`, `render`.
 /// 2. Add a variant to `GameId`, `SceneTag`, and `ScenePayload`, then append `<name>::META` here.
-pub const GAMES: &[GameMeta] = &[chop_chop::META, snake::META];
+pub const GAMES: &[GameMeta] = &[chop_chop::META, snake::META, rush_hour::META];
 
 /// Default `5 ms` frame-sleep slice count (`10 * 5 ms = 50 ms`) shared by Launcher and Chop-Chop.
 pub const DEFAULT_FRAME_SLEEP_SLICES: u8 = 10;
@@ -48,15 +50,17 @@ enum SceneTag {
     Launcher,
     ChopChop,
     Snake,
+    RushHour,
 }
 
 /// `.bss`-resident union sharing SRAM across mutually exclusive scenes so total memory
-/// scales to the single largest active game (~17.1 KB) rather than the sum of all games,
-/// while allowing raw-pointer in-place initialization with zero multi-KB stack copies.
+/// scales to the single largest active game rather than the sum of all games, while
+/// allowing raw-pointer in-place initialization with zero multi-KB stack copies.
 union ScenePayload {
     launcher: ManuallyDrop<Launcher>,
     chop_chop: ManuallyDrop<chop_chop::ChopChop>,
     snake: ManuallyDrop<snake::SnakeGame>,
+    rush_hour: ManuallyDrop<rush_hour::RushHourGame>,
 }
 
 /// Top-level state machine owning the active screen in `.bss` (`SCENE_STORAGE`).
@@ -65,13 +69,16 @@ pub struct ActiveScene {
     payload: ScenePayload,
 }
 
-// Compile-time SRAM guard: keep active game union strictly <= 32 KB of the 264 KB SRAM.
-static_assertions::const_assert!(core::mem::size_of::<ActiveScene>() <= 32 * 1024);
+// Compile-time SRAM guard: cap the mutually exclusive scene union at 112 KB of the
+// RP2040's 264 KB SRAM (reserving headroom for Rush Hour's 96 KB zero-alloc BFS solver
+// while leaving >145 KB free for stack, framebuffer, and peripherals).
+static_assertions::const_assert!(core::mem::size_of::<ActiveScene>() <= 112 * 1024);
 
 // Compile-time proof that no scene variant requires Drop glue on scene transitions.
 static_assertions::const_assert!(!core::mem::needs_drop::<Launcher>());
 static_assertions::const_assert!(!core::mem::needs_drop::<chop_chop::ChopChop>());
 static_assertions::const_assert!(!core::mem::needs_drop::<snake::SnakeGame>());
+static_assertions::const_assert!(!core::mem::needs_drop::<rush_hour::RushHourGame>());
 
 impl ActiveScene {
     /// Creates the boot-time scene starting in `Launcher` inside static `.bss` memory.
@@ -101,6 +108,16 @@ impl ActiveScene {
                 }
                 self.tag = SceneTag::Snake;
             }
+            GameId::RushHour => {
+                // SAFETY: `self.payload` is exclusively owned by `ActiveScene` in `.bss`.
+                // `RushHourGame::init_at_ptr` initializes every field in place before
+                // `self.tag` switches to `SceneTag::RushHour`, avoiding multi-KB stack copies.
+                unsafe {
+                    let rush_ptr = (&raw mut self.payload.rush_hour).cast::<rush_hour::RushHourGame>();
+                    rush_hour::RushHourGame::init_at_ptr(rush_ptr, random);
+                }
+                self.tag = SceneTag::RushHour;
+            }
         }
     }
 
@@ -112,6 +129,7 @@ impl ActiveScene {
                 SceneTag::Launcher => (*self.payload.launcher).on_button(button),
                 SceneTag::ChopChop => (*self.payload.chop_chop).on_button(button),
                 SceneTag::Snake => (*self.payload.snake).on_button(button),
+                SceneTag::RushHour => (*self.payload.rush_hour).on_button(button),
             }
         }
     }
@@ -135,6 +153,10 @@ impl ActiveScene {
                     (*self.payload.snake).tick(random);
                     None
                 }
+                SceneTag::RushHour => {
+                    (*self.payload.rush_hour).tick(random);
+                    None
+                }
             }
         };
 
@@ -154,12 +176,13 @@ impl ActiveScene {
                 SceneTag::Launcher => (*self.payload.launcher).render(display),
                 SceneTag::ChopChop => (*self.payload.chop_chop).render(display),
                 SceneTag::Snake => (*self.payload.snake).render(display),
+                SceneTag::RushHour => (*self.payload.rush_hour).render(display),
             }
         }
     }
 
     /// Returns the number of `5 ms` post-flush polling slices requested by the active scene.
-    /// Allows games like Snake to ramp frame rate smoothly without altering Chop-Chop's timing.
+    /// Allows Snake to ramp pace and Rush Hour to drop to 0 slices while generating puzzles.
     #[inline]
     pub fn frame_sleep_slices(&self) -> u8 {
         // SAFETY: `self.tag` strictly matches the active initialized `self.payload` variant.
@@ -167,6 +190,7 @@ impl ActiveScene {
             match self.tag {
                 SceneTag::Launcher | SceneTag::ChopChop => DEFAULT_FRAME_SLEEP_SLICES,
                 SceneTag::Snake => (*self.payload.snake).frame_sleep_slices(),
+                SceneTag::RushHour => (*self.payload.rush_hour).frame_sleep_slices(),
             }
         }
     }
