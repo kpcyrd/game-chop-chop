@@ -17,7 +17,7 @@ pub const SCREEN_H: u8 = 128;
 pub const ROW_SHIFT: u8 = 6;
 
 /// Top Y coordinate of the 10-pixel-tall HUD bar (`y in 0..10`).
-/// Fits `FONT_5X8` score text on the left and live `logic_render_us` telemetry on the right.
+/// Fits `FONT_5X8` score text cleanly above the fatal top border wall.
 pub const HUD_TOP_Y: u8 = 0;
 
 /// Height in pixels reserved at the top of the portrait screen for HUD text.
@@ -89,6 +89,12 @@ pub const Q8_8_FRAC_MASK: u16 = 0x00FF;
 /// Hard upper bound on atomic `1-px` micro-steps executed in a single frame tick
 /// so custom future configs can never starve frame rendering.
 pub const MAX_SUBSTEPS_PER_TICK: u8 = 16;
+
+/// Default perceptual `5 ms` sleep-slice curve stored in XIP flash (`.rodata`, zero SRAM).
+/// Because the blocking `400 kHz` I2C flush adds a fixed `~25 ms` floor per frame, dropping
+/// `10 ms` early (`8 -> 6 -> 4`) and `5 ms` late (`3 -> 2 -> 1 -> 0`) produces even
+/// `~13–22%` speed jumps across `SPD:1` (`~15.4 px/s`) through `SPD:7` (`~40 px/s` ceiling).
+pub const DEFAULT_SLEEP_CURVE: [u8; 7] = [8, 6, 4, 3, 2, 1, 0];
 
 // ============================================================================
 // Core Coordinate, Direction, and Rule Types
@@ -243,12 +249,17 @@ pub enum FoodEffect {
 /// later without changing `engine.rs` data structures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnakeConfig {
-    /// Initial movement speed in `Q8.8` pixels per tick (`512` = `2.0 px/tick`).
+    /// Initial movement speed in `Q8.8` pixels per tick (`256` = `1.0 px/tick`, parity-free).
     pub speed_q8_8: u16,
-    /// Incremental `Q8.8` speed added per food eaten (`0` = constant speed for v1).
+    /// Incremental `Q8.8` speed added per food eaten (`0` = keep strict `1 px/frame`).
     pub speed_ramp_q8_8: u16,
     /// Maximum `Q8.8` speed ceiling when `speed_ramp_q8_8 > 0`.
     pub max_speed_q8_8: u16,
+    /// Ordered lookup table of `5 ms` frame-sleep slices from `SPD:1` to max speed.
+    /// Lives in `.rodata` flash; pass a 1-element slice (e.g. `&[8]`) for constant pace.
+    pub sleep_curve: &'static [u8],
+    /// Number of food pickups required to advance one tier in `sleep_curve` (`0` = stay at `SPD:1`).
+    pub foods_per_speedup: u8,
     /// Starting contiguous pixel length of the snake (`8 px` horizontal body for v1).
     pub initial_length: u16,
     /// Number of pixels lazily appended via `pending_growth` per food pickup (`4 px` for v1).
@@ -259,26 +270,34 @@ pub struct SnakeConfig {
     pub food_effect: FoodEffect,
     /// Border collision behavior (`WallMode::Fatal` for v1).
     pub wall_mode: WallMode,
-    /// Whether the top-right `logic_render_us` telemetry readout starts visible on launch
-    /// (can always be toggled live during gameplay with `Button::Center`).
-    pub debug_hud_default: bool,
+    /// Minimum 1-based HUD speed level (`SPD:<n>`) at which magnetic food intake activates
+    /// (`0` disables the magnet; default `4` enables it for `SPD:4..=7`, >= ~25 px/s).
+    pub magnet_min_speed_level: u8,
+    /// Additional Manhattan pickup radius in pixels when the magnet is active (`1` = 1-px
+    /// cardinal lane forgiveness; zero FPU/division via `abs_diff`).
+    pub magnet_radius: u8,
 }
 
 impl SnakeConfig {
     /// Classic v1 configuration:
-    /// - Constant `2.0 px/tick` (`Q8.8 = 512`)
-    /// - `8 px` starting body, `+4 px` growth per `1x1` steady-on food
-    /// - Fatal border walls, live telemetry HUD toggleable via Center button
+    /// - Strict `1.0 px/frame` (`Q8.8 = 256`, zero frame-parity skipping)
+    /// - Nonlinear sleep-slice lookup table (`8 -> 6 -> 4 -> 3 -> 2 -> 1 -> 0`),
+    ///   stepping up every 2 food pickups (`SPD:1` -> `SPD:7` at score `12+`)
+    /// - `8 px` starting body, `+4 px` growth per `1x1` steady-on food, fatal walls
+    /// - 1-px magnetic food intake kicking in at `SPD:4+`
     pub const DEFAULT: Self = Self {
-        speed_q8_8: 2 * Q8_8_ONE,
+        speed_q8_8: Q8_8_ONE,
         speed_ramp_q8_8: 0,
-        max_speed_q8_8: 2 * Q8_8_ONE,
+        max_speed_q8_8: Q8_8_ONE,
+        sleep_curve: &DEFAULT_SLEEP_CURVE,
+        foods_per_speedup: 2,
         initial_length: 8,
         growth_per_food: 4,
         food_extent: 0,
         food_effect: FoodEffect::Steady,
         wall_mode: WallMode::Fatal,
-        debug_hud_default: false,
+        magnet_min_speed_level: 4,
+        magnet_radius: 1,
     };
 
     /// Constructs a constant-speed configuration from whole pixels per tick (`1..=MAX_SUBSTEPS_PER_TICK`).
@@ -307,6 +326,20 @@ impl SnakeConfig {
         self
     }
 
+    /// Configures Option A variable frame-sleep slicing (`initial_slices` -> `min_slices`,
+    /// stepping down by `1` slice = `5 ms` every `foods_per_speedup` pickups).
+    /// Configures Option A variable frame-sleep slicing via a flash-resident lookup table,
+    /// advancing one tier every `foods_per_speedup` pickups (`0` locks pace at tier 0).
+    pub const fn with_sleep_curve(
+        mut self,
+        sleep_curve: &'static [u8],
+        foods_per_speedup: u8,
+    ) -> Self {
+        self.sleep_curve = sleep_curve;
+        self.foods_per_speedup = foods_per_speedup;
+        self
+    }
+
     /// Overrides how many pixels the snake grows after eating one food item.
     pub const fn with_growth_per_food(mut self, growth_per_food: u16) -> Self {
         self.growth_per_food = growth_per_food;
@@ -331,9 +364,10 @@ impl SnakeConfig {
         self
     }
 
-    /// Sets whether the live microsecond telemetry readout starts enabled in the HUD.
-    pub const fn with_debug_hud(mut self, enabled: bool) -> Self {
-        self.debug_hud_default = enabled;
+    /// Configures magnetic food intake (`min_speed_level = 0` or `radius = 0` disables it).
+    pub const fn with_magnet(mut self, min_speed_level: u8, radius: u8) -> Self {
+        self.magnet_min_speed_level = min_speed_level;
+        self.magnet_radius = radius;
         self
     }
 
@@ -346,10 +380,12 @@ impl SnakeConfig {
         self.speed_q8_8 > 0
             && self.speed_q8_8 <= self.max_speed_q8_8
             && self.max_speed_q8_8 <= max_speed_allowed
+            && !self.sleep_curve.is_empty()
             && self.initial_length >= 2
             && self.initial_length <= max_horizontal_spawn_len
             && self.growth_per_food >= 1
             && self.food_extent <= 1
+            && self.magnet_radius <= 2
     }
 }
 
@@ -389,4 +425,5 @@ static_assertions::const_assert_eq!(
 );
 
 // Validate default v1 SnakeConfig rules at compile time.
+static_assertions::const_assert!(!DEFAULT_SLEEP_CURVE.is_empty());
 static_assertions::const_assert!(SnakeConfig::DEFAULT.is_valid());

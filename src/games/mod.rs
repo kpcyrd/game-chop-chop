@@ -39,6 +39,9 @@ pub struct GameMeta {
 /// 2. Add a variant to `GameId`, `SceneTag`, and `ScenePayload`, then append `<name>::META` here.
 pub const GAMES: &[GameMeta] = &[chop_chop::META, snake::META];
 
+/// Default `5 ms` frame-sleep slice count (`10 * 5 ms = 50 ms`) shared by Launcher and Chop-Chop.
+pub const DEFAULT_FRAME_SLEEP_SLICES: u8 = 10;
+
 /// Discriminant tag tracking which variant inside `ScenePayload` is currently initialized.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SceneTag {
@@ -151,6 +154,19 @@ impl ActiveScene {
                 SceneTag::Launcher => (*self.payload.launcher).render(display),
                 SceneTag::ChopChop => (*self.payload.chop_chop).render(display),
                 SceneTag::Snake => (*self.payload.snake).render(display),
+            }
+        }
+    }
+
+    /// Returns the number of `5 ms` post-flush polling slices requested by the active scene.
+    /// Allows games like Snake to ramp frame rate smoothly without altering Chop-Chop's timing.
+    #[inline]
+    pub fn frame_sleep_slices(&self) -> u8 {
+        // SAFETY: `self.tag` strictly matches the active initialized `self.payload` variant.
+        unsafe {
+            match self.tag {
+                SceneTag::Launcher | SceneTag::ChopChop => DEFAULT_FRAME_SLEEP_SLICES,
+                SceneTag::Snake => (*self.payload.snake).frame_sleep_slices(),
             }
         }
     }

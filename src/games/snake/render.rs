@@ -1,6 +1,4 @@
-use super::config::{
-    FoodEffect, GridPos, SCREEN_H, SCREEN_W, WALL_TOP_Y,
-};
+use super::config::{FoodEffect, GridPos, SCREEN_H, SCREEN_W, WALL_TOP_Y};
 use super::engine::{DeathReason, GameStatus, SnakeEngine};
 use core::fmt::Debug;
 use embedded_graphics::{
@@ -14,7 +12,7 @@ use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
     primitives::{Line, PrimitiveStyle, Rectangle},
-    text::{Alignment, Baseline, Text},
+    text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
 
 /// Power-of-two animation mask (`16` frames = ~1.18 s at ~13.5 fps).
@@ -37,81 +35,69 @@ const MODAL_W: u32 = 54;
 const MODAL_H: u32 = 50;
 
 /// Renders the complete `64x128` portrait Snake frame:
-/// 1. Top `64x10` HUD bar (score + optional `logic_render_us` live telemetry).
+/// 1. Top `64x10` HUD bar (score).
 /// 2. `1-px` fatal perimeter wall border (`x = 0..=63`, `y = 10..=127`).
 /// 3. Food pixel(s) according to `FoodEffect` (`Steady`, `SubtleBlink`, or `Pulse`).
 /// 4. Contiguous `1x1` snake body via zero-modulo slice iteration.
 /// 5. Centered high-contrast modal overlay on `GameOver` or `Won`.
-pub fn render<D: DrawTarget<Color = BinaryColor>>(
-    engine: &SnakeEngine,
-    logic_render_us: u32,
-    display: &mut D,
-) where
+pub fn render<D: DrawTarget<Color = BinaryColor>>(engine: &SnakeEngine, display: &mut D)
+where
     <D as DrawTarget>::Error: Debug,
 {
-    draw_hud(engine, logic_render_us, display);
+    draw_hud(engine, display);
     draw_walls(display);
     draw_food(engine, display);
     draw_body(engine, display);
 
     match engine.status() {
         GameStatus::Playing => {}
-        GameStatus::Won => draw_modal(
-            "YOU WIN!",
-            "FULL GRID",
-            engine.score(),
-            display,
-        ),
         GameStatus::GameOver(reason) => {
             let subtitle = match reason {
                 DeathReason::Wall => "HIT WALL",
-                DeathReason::SelfCollision => "HIT SELF",
+                DeathReason::SelfCollision => "BIT SELF",
             };
             draw_modal("GAME OVER", subtitle, engine.score(), display);
+        }
+        GameStatus::Won => {
+            draw_modal("YOU WIN!", "FULL GRID", engine.score(), display);
         }
     }
 }
 
-/// Draws the top `64x10` HUD bar (`y in 0..10`) using zero-allocation stack byte buffers.
-/// - Normal view: `"SCORE:<n>"` in `FONT_5X8`.
-/// - Telemetry view (`Button::Center` toggle): `"S:<n>"` left + `"<us>us"` right in `FONT_4X6`.
-fn draw_hud<D: DrawTarget<Color = BinaryColor>>(
-    engine: &SnakeEngine,
-    logic_render_us: u32,
-    display: &mut D,
-) where
+/// Draws the top `64x10` HUD bar (`y in 0..10`) using zero-allocation stack byte buffers:
+/// - Left (`FONT_5X8`): `SCR:<score>` (`x = 1..41` up to 4 digits)
+/// - Right (`FONT_4X6`): `SPD:<level>` (`x = 43..63` right-aligned)
+fn draw_hud<D: DrawTarget<Color = BinaryColor>>(engine: &SnakeEngine, display: &mut D)
+where
     <D as DrawTarget>::Error: Debug,
 {
     let text_5x8 = MonoTextStyle::new(&FONT_5X8, BinaryColor::On);
-    let mut num_buf = itoa::Buffer::new();
-    let score_str = num_buf.format(engine.score());
+    let text_4x6 = MonoTextStyle::new(&FONT_4X6, BinaryColor::On);
 
-    let mut line_buf = [0u8; 20];
-    if !engine.debug_hud() {
-        let label = push_pair(&mut line_buf, b"SCORE:", score_str.as_bytes());
-        Text::with_baseline(label, Point::new(1, 1), text_5x8, Baseline::Top)
-            .draw(display)
-            .unwrap();
-    } else {
-        // Left: compact score ("S:7192" max = 30 px -> x = 1..=30)
-        let left_label = push_pair(&mut line_buf, b"S:", score_str.as_bytes());
-        Text::with_baseline(left_label, Point::new(1, 1), text_5x8, Baseline::Top)
-            .draw(display)
-            .unwrap();
+    let mut score_itoa = itoa::Buffer::new();
+    let score_str = score_itoa.format(engine.score());
+    let mut score_buf = [0u8; 16];
+    let score_label = push_pair(&mut score_buf, b"SCR:", score_str.as_bytes());
+    Text::with_baseline(score_label, Point::new(1, 1), text_5x8, Baseline::Top)
+        .draw(display)
+        .unwrap();
 
-        // Right: live CPU frame time in microseconds ("412us" = 20 px -> x = 43..=62)
-        let mut us_itoa = itoa::Buffer::new();
-        let us_digits = us_itoa.format(logic_render_us);
-        let mut right_buf = [0u8; 16];
-        let right_label = push_pair(&mut right_buf, us_digits.as_bytes(), b"us");
-        let text_4x6 = MonoTextStyle::new(&FONT_4X6, BinaryColor::On);
-        let width_px = (right_label.len() as i32) * 4;
-        let right_x = ((SCREEN_W as i32) - 1 - width_px).max(32);
-
-        Text::with_baseline(right_label, Point::new(right_x, 2), text_4x6, Baseline::Top)
-            .draw(display)
-            .unwrap();
-    }
+    let mut spd_itoa = itoa::Buffer::new();
+    let spd_str = spd_itoa.format(engine.speed_level());
+    let mut spd_buf = [0u8; 12];
+    let spd_label = push_pair(&mut spd_buf, b"SPD:", spd_str.as_bytes());
+    let right_style = TextStyleBuilder::new()
+        .alignment(Alignment::Right)
+        .baseline(Baseline::Top)
+        .build();
+    Text::with_text_style(
+        spd_label,
+        Point::new((SCREEN_W as i32) - 1, 2),
+        text_4x6,
+        right_style,
+    )
+    .draw(display)
+    .unwrap();
 }
 
 /// Draws the `1-px` fatal perimeter wall rectangle spanning `x = 0..=63`, `y = 10..=127`.

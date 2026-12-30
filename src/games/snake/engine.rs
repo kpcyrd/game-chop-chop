@@ -63,6 +63,10 @@ pub struct SnakeEngine {
     current_speed_q8_8: u16,
     /// Fractional `Q8.8` sub-pixel accumulator preserved across frame ticks (`0..=255`).
     phase_q8_8: u16,
+    /// Current 0-based index into `config.sleep_curve` (`0` = `SPD:1`).
+    speed_tier: u8,
+    /// Countdown of food pickups remaining before `speed_tier` advances (zero division).
+    foods_until_speedup: u8,
     /// Ring buffer index (`0..8192`) of the current snake head segment.
     head_idx: u16,
     /// Number of active body pixels currently stored in `segments` (`0..=7192`).
@@ -83,8 +87,6 @@ pub struct SnakeEngine {
     ticks: u32,
     /// Number of `1-px` micro-steps executed during the most recent `tick()` call.
     last_substeps: u8,
-    /// Live toggle state for the top-right microsecond telemetry HUD readout.
-    debug_hud: bool,
 }
 
 // Compile-time SRAM guard: verify `SnakeEngine` fits cleanly within an 18 KB budget.
@@ -101,6 +103,8 @@ impl SnakeEngine {
             config: SnakeConfig::DEFAULT,
             current_speed_q8_8: SnakeConfig::DEFAULT.speed_q8_8,
             phase_q8_8: 0,
+            speed_tier: 0,
+            foods_until_speedup: SnakeConfig::DEFAULT.foods_per_speedup,
             head_idx: 0,
             len: 0,
             pending_growth: 0,
@@ -111,7 +115,6 @@ impl SnakeEngine {
             status: GameStatus::Playing,
             ticks: 0,
             last_substeps: 0,
-            debug_hud: SnakeConfig::DEFAULT.debug_hud_default,
         }
     }
 
@@ -136,6 +139,8 @@ impl SnakeEngine {
             (&raw mut (*ptr).config).write(config);
             (&raw mut (*ptr).current_speed_q8_8).write(config.speed_q8_8);
             (&raw mut (*ptr).phase_q8_8).write(0);
+            (&raw mut (*ptr).speed_tier).write(0);
+            (&raw mut (*ptr).foods_until_speedup).write(config.foods_per_speedup);
             (&raw mut (*ptr).head_idx).write(0);
             (&raw mut (*ptr).len).write(0);
             (&raw mut (*ptr).pending_growth).write(0);
@@ -146,7 +151,6 @@ impl SnakeEngine {
             (&raw mut (*ptr).status).write(GameStatus::Playing);
             (&raw mut (*ptr).ticks).write(0);
             (&raw mut (*ptr).last_substeps).write(0);
-            (&raw mut (*ptr).debug_hud).write(config.debug_hud_default);
 
             (*ptr).init_in_place(config, random);
         }
@@ -156,27 +160,23 @@ impl SnakeEngine {
     /// Only touches the `1 KB` occupancy bitmap and the active `initial_length` ring slots.
     pub fn init_in_place<R: RngCore>(&mut self, config: SnakeConfig, random: &mut Random<R>) {
         debug_assert!(config.is_valid());
-        self.debug_hud = config.debug_hud_default;
-        self.reset_with_config_preserving_hud(config, random);
+        self.reset_with_config(config, random);
     }
 
-    /// Restarts the game in-place with the current `SnakeConfig` while preserving the player's
-    /// live `debug_hud` toggle setting across quick retries.
+    /// Restarts the game in-place using the current `SnakeConfig`.
     pub fn reset_in_place<R: RngCore>(&mut self, random: &mut Random<R>) {
         let config = self.config;
-        self.reset_with_config_preserving_hud(config, random);
+        self.reset_with_config(config, random);
     }
 
     /// Shared in-place reset routine writing only active initial segments and clearing `occupied`.
-    fn reset_with_config_preserving_hud<R: RngCore>(
-        &mut self,
-        config: SnakeConfig,
-        random: &mut Random<R>,
-    ) {
+    fn reset_with_config<R: RngCore>(&mut self, config: SnakeConfig, random: &mut Random<R>) {
         self.occupied.fill(0);
         self.config = config;
         self.current_speed_q8_8 = config.speed_q8_8;
         self.phase_q8_8 = 0;
+        self.speed_tier = 0;
+        self.foods_until_speedup = config.foods_per_speedup;
         self.pending_growth = 0;
         self.dir = Dir::Right;
         self.turn_queue = [None, None];
@@ -222,6 +222,8 @@ impl SnakeEngine {
         self.config = config;
         self.current_speed_q8_8 = config.speed_q8_8;
         self.phase_q8_8 = 0;
+        self.speed_tier = 0;
+        self.foods_until_speedup = config.foods_per_speedup;
         self.pending_growth = 0;
         self.dir = dir;
         self.turn_queue = [None, None];
@@ -275,12 +277,6 @@ impl SnakeEngine {
         } else if self.turn_queue[1].is_none() {
             self.turn_queue[1] = Some(requested);
         }
-    }
-
-    /// Toggles the top-right `logic_render_us` telemetry readout on or off.
-    #[inline]
-    pub fn toggle_debug_hud(&mut self) {
-        self.debug_hud = !self.debug_hud;
     }
 
     /// Advances the simulation by one outer frame tick, executing `N` atomic `1-px` micro-steps
@@ -373,22 +369,30 @@ impl SnakeEngine {
             return;
         }
 
-        // 8. Check food pickup at `next_pos`.
+        // 8. Check food pickup on this exact 1-px micro-step.
         if self.hits_food(next_pos) {
             self.score = self.score.saturating_add(1);
+            self.pending_growth = self
+                .pending_growth
+                .saturating_add(self.config.growth_per_food);
 
-            // Cap queued growth so `len + pending_growth` never exceeds `PLAYABLE_CELLS`.
-            let max_remaining =
-                PLAYABLE_CELLS.saturating_sub(self.len.saturating_add(self.pending_growth));
-            let add_growth = self.config.growth_per_food.min(max_remaining);
-            self.pending_growth += add_growth;
-
-            // Apply optional per-food Q8.8 speed ramp (`0` in v1 constant-speed config).
+            // Apply optional per-food Q8.8 speed ramp (`0` in v1).
             if self.config.speed_ramp_q8_8 > 0 {
                 self.current_speed_q8_8 = self
                     .current_speed_q8_8
                     .saturating_add(self.config.speed_ramp_q8_8)
                     .min(self.config.max_speed_q8_8);
+            }
+
+            // Apply Option A variable frame-sleep ramp (zero division on Cortex-M0+).
+            // Apply Option A perceptual lookup-table ramp (zero division on Cortex-M0+).
+            let max_tier = self.config.sleep_curve.len().saturating_sub(1);
+            if self.config.foods_per_speedup > 0 && (self.speed_tier as usize) < max_tier {
+                self.foods_until_speedup = self.foods_until_speedup.saturating_sub(1);
+                if self.foods_until_speedup == 0 {
+                    self.speed_tier = self.speed_tier.saturating_add(1);
+                    self.foods_until_speedup = self.config.foods_per_speedup;
+                }
             }
 
             if !self.spawn_food(random) {
@@ -407,15 +411,21 @@ impl SnakeEngine {
     }
 
     /// Returns `true` if `pos` touches the active food target (`1x1` pixel when `food_extent == 0`,
-    /// or `3x3` cardinal cross `+` when `food_extent == 1`).
+    /// expanded by `magnet_radius` in Manhattan distance once `speed_level() >= magnet_min_speed_level`).
     #[inline]
     fn hits_food(&self, pos: GridPos) -> bool {
-        if self.config.food_extent == 0 {
+        let magnet = if self.is_magnet_active() {
+            self.config.magnet_radius
+        } else {
+            0
+        };
+        let radius = self.config.food_extent.saturating_add(magnet);
+        if radius == 0 {
             pos == self.food
         } else {
             let dx = pos.x.abs_diff(self.food.x);
             let dy = pos.y.abs_diff(self.food.y);
-            dx.saturating_add(dy) <= self.config.food_extent
+            dx.saturating_add(dy) <= radius
         }
     }
 
@@ -632,6 +642,38 @@ impl SnakeEngine {
         self.current_speed_q8_8
     }
 
+    /// Returns the number of `5 ms` sleep slices `main.rs` should wait after flushing this frame.
+    /// Indexes `config.sleep_curve` while `Playing`, and drops back to the standard
+    /// `50 ms` (`10` slices) idle cadence on `GameOver` / `Won`.
+    #[inline]
+    pub const fn sleep_slices(&self) -> u8 {
+        match self.status {
+            GameStatus::Playing => {
+                let idx = self.speed_tier as usize;
+                if idx < self.config.sleep_curve.len() {
+                    self.config.sleep_curve[idx]
+                } else {
+                    0
+                }
+            }
+            GameStatus::Won | GameStatus::GameOver(_) => crate::games::DEFAULT_FRAME_SLEEP_SLICES,
+        }
+    }
+
+    /// Returns the 1-based arcade speed level (`1..=config.sleep_curve.len()`) for the HUD.
+    #[inline]
+    pub const fn speed_level(&self) -> u8 {
+        self.speed_tier.saturating_add(1)
+    }
+
+    /// Returns `true` when magnetic food intake is active at the current speed tier.
+    #[inline(always)]
+    pub const fn is_magnet_active(&self) -> bool {
+        self.config.magnet_radius > 0
+            && self.config.magnet_min_speed_level > 0
+            && self.speed_level() >= self.config.magnet_min_speed_level
+    }
+
     #[inline]
     pub const fn ticks(&self) -> u32 {
         self.ticks
@@ -640,11 +682,6 @@ impl SnakeEngine {
     #[inline]
     pub const fn last_substeps(&self) -> u8 {
         self.last_substeps
-    }
-
-    #[inline]
-    pub const fn debug_hud(&self) -> bool {
-        self.debug_hud
     }
 }
 

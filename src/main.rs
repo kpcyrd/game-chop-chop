@@ -10,7 +10,7 @@ mod timer;
 use crate::games::{ActiveScene, Button};
 use crate::random::Random;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use defmt_rtt as _;
 use eh0::timer::CountDown;
 use embedded_hal::digital::InputPin;
@@ -30,10 +30,7 @@ use waveshare_rp2040_zero::{
     },
 };
 
-/// Number of sub-frame GPIO polling intervals per 50 ms frame delay.
-const POLL_SLICES_PER_FRAME: u8 = 10;
-
-/// Duration of each sub-frame polling slice in milliseconds (10 * 5 ms = 50 ms).
+/// Duration of each sub-frame polling slice in milliseconds (`N * 5 ms` per frame).
 /// Enforces a >= 5 ms minimum gap between consecutive pin reads for bounce immunity.
 const POLL_SLICE_MS: u32 = 5;
 
@@ -58,48 +55,6 @@ fn take_scene() -> &'static mut ActiveScene {
     SCENE_TAKEN.store(true, Ordering::Relaxed);
     // SAFETY: Single-core thread-mode initialization guarded by `SCENE_TAKEN`.
     unsafe { &mut *SCENE_STORAGE.0.get() }
-}
-
-/// Lock-free per-frame timing telemetry measured from the RP2040 1 MHz hardware timer.
-/// Stored via ARMv6-M native 32-bit atomic loads/stores so scenes or an on-screen
-/// debug HUD can inspect real hardware timings with zero heap or signature coupling.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrameTelemetry {
-    /// Wrapping frame counter since boot.
-    pub frame: u32,
-    /// Elapsed microseconds spent in `scene.tick()` + `display.clear()` + `scene.render()`.
-    pub logic_render_us: u32,
-    /// Elapsed microseconds spent pushing the 1 KB framebuffer over 400 kHz I2C.
-    pub flush_us: u32,
-    /// High-water mark of `logic_render_us` observed since boot.
-    pub max_logic_render_us: u32,
-}
-
-static TELEMETRY_FRAME: AtomicU32 = AtomicU32::new(0);
-static TELEMETRY_LOGIC_RENDER_US: AtomicU32 = AtomicU32::new(0);
-static TELEMETRY_FLUSH_US: AtomicU32 = AtomicU32::new(0);
-static TELEMETRY_MAX_LOGIC_RENDER_US: AtomicU32 = AtomicU32::new(0);
-
-/// Records the latest frame's CPU and I2C bus durations in microseconds.
-#[inline]
-fn record_telemetry(frame: u32, logic_render_us: u32, flush_us: u32, max_logic_render_us: u32) {
-    TELEMETRY_FRAME.store(frame, Ordering::Relaxed);
-    TELEMETRY_LOGIC_RENDER_US.store(logic_render_us, Ordering::Relaxed);
-    TELEMETRY_FLUSH_US.store(flush_us, Ordering::Relaxed);
-    TELEMETRY_MAX_LOGIC_RENDER_US.store(max_logic_render_us, Ordering::Relaxed);
-}
-
-/// Returns a snapshot of the most recent frame timing metrics for optional HUD display.
-#[allow(dead_code)]
-#[inline]
-pub fn frame_telemetry() -> FrameTelemetry {
-    FrameTelemetry {
-        frame: TELEMETRY_FRAME.load(Ordering::Relaxed),
-        logic_render_us: TELEMETRY_LOGIC_RENDER_US.load(Ordering::Relaxed),
-        flush_us: TELEMETRY_FLUSH_US.load(Ordering::Relaxed),
-        max_logic_render_us: TELEMETRY_MAX_LOGIC_RENDER_US.load(Ordering::Relaxed),
-    }
 }
 
 /// Edge transition emitted by a debounced digital button probe.
@@ -250,35 +205,24 @@ fn main() -> ! {
     let scene = take_scene();
     let mut random = Random::new(rosc);
 
-    let mut frame_counter: u32 = 0;
-    let mut max_logic_render_us: u32 = 0;
-
     loop {
-        // 1. Measure CPU time spent updating game state and rasterizing the framebuffer.
-        let t0 = timer.get_counter().ticks();
+        // 1. Update active scene state and rasterize the 64x128 framebuffer.
         scene.tick(&mut random);
         display.clear();
         scene.render(&mut display);
-        let t1 = timer.get_counter().ticks();
 
-        // 2. Measure blocking I2C1 transfer time (~23 ms for 1,024 bytes at 400 kHz).
+        // 2. Push the 1 KB framebuffer over 400 kHz I2C1 (~23-28 ms).
         display.flush().unwrap();
-        let t2 = timer.get_counter().ticks();
 
-        let logic_render_us = t1.wrapping_sub(t0) as u32;
-        let flush_us = t2.wrapping_sub(t1) as u32;
-        if logic_render_us > max_logic_render_us {
-            max_logic_render_us = logic_render_us;
-        }
-        frame_counter = frame_counter.wrapping_add(1);
-        record_telemetry(frame_counter, logic_render_us, flush_us, max_logic_render_us);
-
-        // 3. Poll immediately after the ~23 ms I2C flush so presses started mid-transfer
+        // 3. Poll immediately after the blocking I2C flush so presses started mid-transfer
         //    are captured right away while preserving >= 5 ms separation from prior polls.
         buttons.poll(scene);
 
-        // 4. Wait 50 ms across 10 x 5 ms slices, scanning GPIO edges at 200 Hz.
-        for _ in 0..POLL_SLICES_PER_FRAME {
+        // 4. Wait `frame_sleep_slices * 5 ms`, scanning GPIO edges at 200 Hz.
+        //    Even at 0 slices (Snake top pace), the ~23-28 ms I2C flush preserves >= 23 ms
+        //    separation between consecutive pin reads for switch bounce immunity.
+        let sleep_slices = scene.frame_sleep_slices();
+        for _ in 0..sleep_slices {
             delay.start(POLL_SLICE_MS.millis());
             let _ = nb::block!(delay.wait());
             buttons.poll(scene);
