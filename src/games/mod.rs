@@ -1,4 +1,5 @@
 pub mod chop_chop;
+pub mod flappy_nerd;
 pub mod rush_hour;
 pub mod snake;
 
@@ -25,6 +26,7 @@ pub enum GameId {
     ChopChop,
     Snake,
     RushHour,
+    FlappyNerd,
 }
 
 /// Static descriptor displayed on the boot-time portrait Launcher cards.
@@ -39,7 +41,12 @@ pub struct GameMeta {
 /// To register a new game:
 /// 1. Create `src/games/<name>/mod.rs` exposing `META`, `on_button`, `tick`, `render`.
 /// 2. Add a variant to `GameId`, `SceneTag`, and `ScenePayload`, then append `<name>::META` here.
-pub const GAMES: &[GameMeta] = &[chop_chop::META, snake::META, rush_hour::META];
+pub const GAMES: &[GameMeta] = &[
+    chop_chop::META,
+    snake::META,
+    rush_hour::META,
+    flappy_nerd::META,
+];
 
 /// Default `5 ms` frame-sleep slice count (`10 * 5 ms = 50 ms`) shared by Launcher and Chop-Chop.
 pub const DEFAULT_FRAME_SLEEP_SLICES: u8 = 10;
@@ -51,6 +58,7 @@ enum SceneTag {
     ChopChop,
     Snake,
     RushHour,
+    FlappyNerd,
 }
 
 /// `.bss`-resident union sharing SRAM across mutually exclusive scenes so total memory
@@ -61,6 +69,7 @@ union ScenePayload {
     chop_chop: ManuallyDrop<chop_chop::ChopChop>,
     snake: ManuallyDrop<snake::SnakeGame>,
     rush_hour: ManuallyDrop<rush_hour::RushHourGame>,
+    flappy_nerd: ManuallyDrop<flappy_nerd::FlappyNerdGame>,
 }
 
 /// Top-level state machine owning the active screen in `.bss` (`SCENE_STORAGE`).
@@ -79,6 +88,7 @@ static_assertions::const_assert!(!core::mem::needs_drop::<Launcher>());
 static_assertions::const_assert!(!core::mem::needs_drop::<chop_chop::ChopChop>());
 static_assertions::const_assert!(!core::mem::needs_drop::<snake::SnakeGame>());
 static_assertions::const_assert!(!core::mem::needs_drop::<rush_hour::RushHourGame>());
+static_assertions::const_assert!(!core::mem::needs_drop::<flappy_nerd::FlappyNerdGame>());
 
 impl ActiveScene {
     /// Creates the boot-time scene starting in `Launcher` inside static `.bss` memory.
@@ -118,6 +128,17 @@ impl ActiveScene {
                 }
                 self.tag = SceneTag::RushHour;
             }
+            GameId::FlappyNerd => {
+                // SAFETY: `self.payload` is exclusively owned by `ActiveScene` in `.bss`.
+                // `FlappyNerdGame::init_at_ptr` initializes every field in place before
+                // `self.tag` switches to `SceneTag::FlappyNerd`.
+                unsafe {
+                    let flappy_ptr =
+                        (&raw mut self.payload.flappy_nerd).cast::<flappy_nerd::FlappyNerdGame>();
+                    flappy_nerd::FlappyNerdGame::init_at_ptr(flappy_ptr, random);
+                }
+                self.tag = SceneTag::FlappyNerd;
+            }
         }
     }
 
@@ -130,6 +151,7 @@ impl ActiveScene {
                 SceneTag::ChopChop => (*self.payload.chop_chop).on_button(button),
                 SceneTag::Snake => (*self.payload.snake).on_button(button),
                 SceneTag::RushHour => (*self.payload.rush_hour).on_button(button),
+                SceneTag::FlappyNerd => (*self.payload.flappy_nerd).on_button(button),
             }
         }
     }
@@ -157,6 +179,10 @@ impl ActiveScene {
                     (*self.payload.rush_hour).tick(random);
                     None
                 }
+                SceneTag::FlappyNerd => {
+                    (*self.payload.flappy_nerd).tick(random);
+                    None
+                }
             }
         };
 
@@ -177,6 +203,7 @@ impl ActiveScene {
                 SceneTag::ChopChop => (*self.payload.chop_chop).render(display),
                 SceneTag::Snake => (*self.payload.snake).render(display),
                 SceneTag::RushHour => (*self.payload.rush_hour).render(display),
+                SceneTag::FlappyNerd => (*self.payload.flappy_nerd).render(display),
             }
         }
     }
@@ -191,6 +218,7 @@ impl ActiveScene {
                 SceneTag::Launcher | SceneTag::ChopChop => DEFAULT_FRAME_SLEEP_SLICES,
                 SceneTag::Snake => (*self.payload.snake).frame_sleep_slices(),
                 SceneTag::RushHour => (*self.payload.rush_hour).frame_sleep_slices(),
+                SceneTag::FlappyNerd => (*self.payload.flappy_nerd).frame_sleep_slices(),
             }
         }
     }
