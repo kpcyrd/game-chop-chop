@@ -1,7 +1,7 @@
 #![warn(unused)] // TODO
 
-use crate::game;
-use crate::gfx;
+use crate::games::chop_chop::game;
+use crate::games::chop_chop::gfx;
 use crate::timer::Timer;
 use core::cmp;
 use embedded_graphics::prelude::*;

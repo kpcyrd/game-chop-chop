@@ -1,4 +1,4 @@
-use crate::gfx;
+use crate::games::chop_chop::gfx;
 use core::fmt::Debug;
 use embedded_graphics::{
     draw_target::DrawTarget,

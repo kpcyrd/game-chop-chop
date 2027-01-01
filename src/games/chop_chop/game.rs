@@ -1,8 +1,8 @@
-use crate::gfx;
-use crate::gfx::blade::Blade;
-use crate::gfx::tile::Tile;
-use crate::narrator::Narrator;
-use crate::pieces::{self, Piece};
+use crate::games::chop_chop::gfx;
+use crate::games::chop_chop::gfx::blade::Blade;
+use crate::games::chop_chop::gfx::tile::Tile;
+use crate::games::chop_chop::narrator::Narrator;
+use crate::games::chop_chop::pieces::{self, Piece};
 use crate::random::Random;
 use crate::timer::Timer;
 use core::fmt::Debug;
